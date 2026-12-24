@@ -1,9 +1,4 @@
-PySide6
-PyMuPDF
-opencv-python
-numpy
+pypdf
 Pillow
-pytesseract
-pyttsx3
-soundfile
-argostranslate
+imageio-ffmpeg
+pyinstaller
