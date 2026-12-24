@@ -1,0 +1,9 @@
+PySide6
+PyMuPDF
+opencv-python
+numpy
+Pillow
+pytesseract
+pyttsx3
+soundfile
+argostranslate
