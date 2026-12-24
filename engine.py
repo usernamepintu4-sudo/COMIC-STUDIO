@@ -1,6 +1,6 @@
-import base64, hashlib, io, json, os, re, subprocess, urllib.request, wave
+import base64, hashlib, io, json, os, re, subprocess, sys, urllib.request, wave
 from pathlib import Path
-import imageio_ffmpeg
+import imageio_ffmpeg, pypdfium2
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
 from pypdf import PdfReader
 
@@ -13,23 +13,31 @@ def run(cmd, **kw):
     r = subprocess.run(cmd, capture_output=True, creationflags=FLAGS, **kw)
     if r.returncode: raise RuntimeError(r.stderr.decode(errors="ignore")[-800:])
 
+def ocr(path):
+    exe = Path(sys.executable).parent / "tesseract" / "tesseract.exe"
+    r = subprocess.run([str(exe) if exe.exists() else "tesseract", str(path), "stdout", "-l", "eng"],
+                       capture_output=True, creationflags=FLAGS)
+    if r.returncode: raise RuntimeError("Text reading (OCR) failed: " + r.stderr.decode(errors="ignore")[-300:])
+    lines = r.stdout.decode("utf-8", errors="ignore").splitlines()
+    return " ".join(l.strip() for l in lines if re.search(r"[A-Za-z]{2}", l))
+
 def import_pdf(pdf, folder):
-    """Return (scene text, {page: image path}). Scanned pages need OCR (not included)."""
+    """Return (scene text, {page: image path}). Pages without selectable text are read with OCR."""
     out, images = [], {}
+    doc = pypdfium2.PdfDocument(pdf)
     for n, page in enumerate(PdfReader(pdf).pages, 1):
-        try:
-            if page.images:
-                p = Path(folder) / f"page{n}.png"
-                max((i.image for i in page.images), key=lambda i: i.width*i.height).convert("RGB").save(p)
-                images[str(n)] = str(p)
-        except Exception: pass
+        p = Path(folder) / f"page{n}.png"
+        doc[n-1].render(scale=2.5).to_pil().convert("RGB").save(p)
+        images[str(n)] = str(p)
         text = " ".join((page.extract_text() or "").split())
+        if len(text) < 20: text = ocr(p) or text
         chunk = ""
-        for s in re.split(r"(?<=[.!?।])\s+", text):
+        for s in re.split(r"(?<=[.!?])\s+", text):
             if chunk and len(chunk) + len(s) > 260:
                 out.append(f"[p{n}] {chunk}"); chunk = ""
             chunk = f"{chunk} {s}".strip()
         if chunk: out.append(f"[p{n}] {chunk}")
+    doc.close()
     return "\n\n".join(out), images
 
 def speak(text, wav, voice, rate):

@@ -2,3 +2,4 @@ pypdf
 Pillow
 imageio-ffmpeg
 pyinstaller
+pypdfium2
