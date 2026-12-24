@@ -8,12 +8,16 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install -r requirements.txt
-      - run: pyinstaller --noconsole --name ComicStudio --collect-all imageio_ffmpeg app.py
+      - run: pyinstaller --noconsole --name ComicStudio --collect-all imageio_ffmpeg --collect-all pypdfium2 --collect-all pypdfium2_raw app.py
+      - run: choco install tesseract -y --no-progress
+      - run: Copy-Item 'C:\Program Files\Tesseract-OCR' dist\ComicStudio\tesseract -Recurse
       - run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
       - name: Install and test
         run: |
           $i = Start-Process output\CinematicComicStudioV2_Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /DIR=C:\ccs' -Wait -PassThru
           if ($i.ExitCode) { exit 1 }
+          & C:\ccs\tesseract\tesseract.exe --list-langs
+          if ($LASTEXITCODE) { exit 1 }
           $t = Start-Process C:\ccs\ComicStudio.exe '--selftest' -PassThru
           if (-not $t.WaitForExit(300000) -or $t.ExitCode) { $t.Kill(); exit 1 }
       - uses: actions/upload-artifact@v4
