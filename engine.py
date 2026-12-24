@@ -1,4 +1,4 @@
-import base64, hashlib, io, json, os, re, subprocess, sys, urllib.request, wave
+import base64, hashlib, io, json, math, os, random, re, subprocess, sys, urllib.request, wave
 from pathlib import Path
 import imageio_ffmpeg, pypdfium2
 import numpy as np
@@ -139,21 +139,58 @@ def import_pdf(pdf, folder):
 
 _tts = None
 
+# tag: (speed, pitch, volume, pause after a sentence)
+MOODS = {"calm": (0.92, 1.0, 0.85, 0.5), "happy": (1.04, 1.05, 0.95, 0.35), "excited": (1.13, 1.09, 1.0, 0.25),
+         "sad": (0.80, 0.94, 0.7, 0.8), "scared": (1.12, 1.07, 0.7, 0.35), "angry": (1.06, 0.95, 1.0, 0.3),
+         "whisper": (0.85, 0.98, 0.35, 0.55)}
+# character tag: (Kokoro voice, pitch)
+CAST = {"girl": ("af_bella", 1.15), "boy": ("am_puck", 1.14), "woman": ("af_sarah", 1.0),
+        "man": ("am_michael", 0.96), "oldman": ("am_onyx", 0.90), "robot": ("am_puck", 1.08)}
+FX = ["zoomin", "zoomout", "panleft", "panright", "shake", "flash", "rain", "snow", "sparkle"]
+TAG = r"\[(?:pause(?:\s+[\d.]+)?|" + "|".join([*MOODS, *CAST, *FX, "narrator"]) + r")\]"
+
+def plain(text):
+    """Text for the subtitle: without voice tags and stretch marks."""
+    return " ".join(re.sub(TAG, " ", text, flags=re.I).replace("*", "").split())
+
 def speak(text, wav, voice, rate):
-    """Neural narration (Kokoro, offline). Pace and pauses follow the punctuation."""
+    """Neural narration (Kokoro, offline) with moods, pauses and stretched words."""
     global _tts
     if _tts is None:
         base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent / "voices"
         _tts = Kokoro(str(base / "kokoro-v1.0.onnx"), str(base / "voices-v1.0.bin"))
     name = "am_michael" if voice == "Male" else "af_heart"
-    sr, parts = 24000, [np.zeros(2400, np.float32)]
-    for line in re.split(r"(?<=[.!?])\s+", text.strip()):
-        if not re.search(r"[A-Za-z0-9]", line): continue
-        if line.isupper(): line = line.capitalize()  # stops capitals being spelled out
-        slow = line.endswith(("...", "\u2026"))
-        pace = 0.85 if slow else 1.05 if line.endswith("!") else 0.95
-        audio, sr = _tts.create(line, voice=name, speed=min(2.0, max(0.5, pace * (1 + rate * 0.04))), lang="en-us")
-        parts += [audio, np.zeros(int(sr * (0.7 if slow else 0.4)), np.float32)]
+    narrator, who, sr, mood, parts = name, None, 24000, None, [np.zeros(2400, np.float32)]
+    silence = lambda sec: np.zeros(int(sr * sec), np.float32)
+    for token in re.split("(" + TAG + r"|\*[^*]+\*)", text, flags=re.I):
+        if re.fullmatch(TAG, token, re.I):
+            words = token[1:-1].lower().split()
+            if words[0] in FX: continue  # picture effect, handled by render
+            if words[0] in CAST: who = words[0]
+            elif words[0] == "narrator": who = None
+            elif words[0] != "pause": mood = words[0]
+            else:
+                try: parts.append(silence(min(float(words[1]), 5)))
+                except (IndexError, ValueError): parts.append(silence(0.8))
+            continue
+        stretch = len(token) > 2 and token[0] == token[-1] == "*"
+        for line in re.split(r"(?<=[.!?\u2026\u2014])\s+", token.strip("* ")):
+            if not re.search(r"[A-Za-z0-9]", line): continue
+            if line.isupper(): line = line.capitalize()
+            trail = line.endswith(("...", "\u2026", "\u2014"))
+            auto = (0.85, 0.98, 0.9, 0.8) if trail else (1.06, 1.04, 1.0, 0.35) if line.endswith("!") else (0.95, 1.0, 0.9, 0.45)
+            speed, pitch, volume, gap = MOODS[mood] if mood else auto
+            name, char_pitch = CAST[who] if who else (narrator, 1.0)
+            pitch *= char_pitch
+            if stretch: speed, gap = speed * 0.65, 0.15
+            speed = min(2.0, max(0.5, speed * (1 + rate * 0.04) / pitch))
+            audio, sr = _tts.create(line, voice=name, speed=speed, lang="en-us")
+            # resampling shifts the pitch; the speed above was adjusted to make up for it
+            audio = np.interp(np.arange(0, len(audio), pitch), np.arange(len(audio)), audio)
+            if who == "robot":  # a very short echo gives a metallic sound
+                d = int(sr * 0.006)
+                audio = (np.pad(audio, (0, d)) + 0.7 * np.pad(audio, (d, 0))) / 1.5
+            parts += [audio.astype(np.float32) * volume, silence(gap)]
     data = (np.clip(np.concatenate(parts), -1, 1) * 32767).astype("<i2")
     with wave.open(str(wav), "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(data.tobytes())
@@ -195,7 +232,7 @@ def render(project, out, progress=lambda m: None, stop=lambda: False):
         m = re.match(r"\[p([\d.]+)\]\s*", block)
         page, text = (m[1], block[m.end():]) if m else ("", block)
         src = project.get("images", {}).get(page)
-        key = hashlib.sha1(json.dumps(["kokoro1", block, src, size] + [project.get(k) for k in
+        key = hashlib.sha1(json.dumps(["fx1", block, src, size] + [project.get(k) for k in
               ("style", "characters", "sd", "voice", "rate")]).encode()).hexdigest()[:16]
         clip = work / f"{key}.mp4"; clips.append(clip)
         if clip.exists(): continue
@@ -209,11 +246,15 @@ def render(project, out, progress=lambda m: None, stop=lambda: False):
         back = ImageOps.fit(img, size).filter(ImageFilter.GaussianBlur(25))
         fg = ImageOps.contain(img, size); back.paste(fg, ((size[0]-fg.width)//2, (size[1]-fg.height)//2))
         pic, cap, wav = (work / f"{key}{e}" for e in (".png", "_c.png", ".wav"))
-        back.save(pic); caption(text, size, cap)
+        back.save(pic); caption(plain(text), size, cap)
         speak(text, wav, project.get("voice", "Female"), project.get("rate", 0))
         with wave.open(str(wav)) as a: dur = max(a.getnframes()/a.getframerate() + .5, 2.5)
         fps = 30; n = round(dur*fps); tmp = work / f"{key}.part.mp4"
         over = Image.open(cap); w, h = size
+        tags = {m.lower() for m in re.findall(r"\[(\w+)\]", text)}
+        moves = ["zoomin", "panright", "zoomout", "panleft"]
+        move = next((m for m in moves if m in tags), moves[i % 4])
+        rnd = random.Random(i); dots = [(rnd.random(), rnd.random(), rnd.random()) for _ in range(160)]
         with open(work / "ffmpeg.log", "wb") as log:
             enc = subprocess.Popen([ff, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
                 "-i", "-", "-i", str(wav), "-af", "apad", "-t", f"{n/fps:.4f}", "-c:v", "libx264", "-preset", "veryfast",
@@ -222,11 +263,37 @@ def render(project, out, progress=lambda m: None, stop=lambda: False):
             for f in range(n):
                 if stop(): enc.kill(); enc.wait(); raise RuntimeError("Cancelled. Export again to resume.")
                 t = f / max(n-1, 1); t = t*t*(3-2*t)  # ease in and out
-                zoom = 1 + .10 * (t if i % 2 == 0 else 1-t)
+                sec = f / fps
+                if move.startswith("pan"):
+                    zoom = 1.12; fx = t if move == "panright" else 1 - t; fy = .5
+                else:
+                    zoom = 1 + .12 * (t if move == "zoomin" else 1 - t); fx = fy = .5
+                if "shake" in tags and sec < .8:
+                    zoom = max(zoom, 1.08); k = 1 - sec / .8
+                    fx += .5 * k * math.sin(sec * 55); fy += .5 * k * math.cos(sec * 47)
                 cw, ch = w/zoom, h/zoom
+                x, y = (w-cw) * min(1, max(0, fx)), (h-ch) * min(1, max(0, fy))
                 # fractional crop box: moves by less than a pixel, so no shaking
-                frame = back.resize(size, Image.BICUBIC, box=((w-cw)/2, (h-ch)/2, (w+cw)/2, (h+ch)/2))
+                frame = back.resize(size, Image.BICUBIC, box=(x, y, x+cw, y+ch))
+                d = ImageDraw.Draw(frame, "RGBA")
+                for px, py, v in dots:
+                    if "rain" in tags:
+                        rx, ry = px*w, (py*h + sec*h*(1.1 + v*.5)) % h
+                        d.line([(rx, ry), (rx - h*.008, ry + h*.035)], fill=(200, 220, 255, 140), width=2)
+                    if "snow" in tags:
+                        r = h * (.002 + v*.004)
+                        sx, sy = px*w + math.sin(sec*1.5 + v*9)*h*.02, (py*h + sec*h*(.08 + v*.1)) % h
+                        d.ellipse([sx-r, sy-r, sx+r, sy+r], fill=(255, 255, 255, 210))
+                for px, py, v in dots[:40] if "sparkle" in tags else []:
+                    glow = max(0, math.sin(sec*4 + v*20))
+                    r, sx, sy = h*.018*glow, px*w, py*h
+                    d.line([(sx-r, sy), (sx+r, sy)], fill=(255, 245, 190, int(255*glow)), width=2)
+                    d.line([(sx, sy-r), (sx, sy+r)], fill=(255, 245, 190, int(255*glow)), width=2)
+                if "flash" in tags and sec < .4:
+                    frame = Image.blend(frame, Image.new("RGB", size, "white"), 1 - sec/.4)
                 frame.paste(over, (0, 0), over)
+                fade = min(1, (f+1) / 8, (n-f) / 8)  # soft fade between scenes
+                if fade < 1: frame = frame.point([int(p*fade) for p in range(256)] * 3)
                 enc.stdin.write(frame.tobytes())
             enc.stdin.close()
             if enc.wait(): raise RuntimeError("Video encoding failed. See ffmpeg.log in the .cache folder.")
