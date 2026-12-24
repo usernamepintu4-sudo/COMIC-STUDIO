@@ -1,6 +1,8 @@
 import base64, hashlib, io, json, os, re, subprocess, sys, urllib.request, wave
 from pathlib import Path
 import imageio_ffmpeg, pypdfium2
+import numpy as np
+from kokoro_onnx import Kokoro
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
 from pypdf import PdfReader
 
@@ -35,6 +37,7 @@ def bubbles(path):
         x0, x1 = min(r[0] for r in rows.values()), max(r[1] for r in rows.values())
         y0, y1 = min(rows), max(rows)
         if count < 0.4 * (x1-x0+1) * (y1-y0+1): continue
+        if count < 0.65 * sum(hi-lo+1 for lo, hi in rows.values()): continue  # bubbles are mostly plain white
         mask = Image.new("L", small.size)
         d = ImageDraw.Draw(mask)
         for y, (lo, hi) in rows.items(): d.line([(lo, y), (hi, y)], fill=255)
@@ -64,11 +67,20 @@ def ocr_page(path):
 
 def ocr(path, mode):
     exe = Path(sys.executable).parent / "tesseract" / "tesseract.exe"
-    r = subprocess.run([str(exe) if exe.exists() else "tesseract", str(path), "stdout", "-l", "eng", "--psm", mode],
+    r = subprocess.run([str(exe) if exe.exists() else "tesseract", str(path), "stdout", "-l", "eng", "--psm", mode, "-c", "tessedit_create_tsv=1"],
                        capture_output=True, creationflags=FLAGS)
     if r.returncode: raise RuntimeError("Text reading (OCR) failed: " + r.stderr.decode(errors="ignore")[-300:])
-    lines = r.stdout.decode("utf-8", errors="ignore").splitlines()
-    return " ".join(l.strip() for l in lines if re.search(r"[A-Za-z]{2}", l))
+    words = []
+    for row in r.stdout.decode("utf-8", errors="ignore").splitlines()[1:]:
+        c = row.split("\t")
+        if len(c) < 12 or float(c[10]) < 60: continue  # skip uncertain guesses
+        w = c[11].strip()
+        if w and not re.search(r"[\[\]{}<>|\\=~_@#^]", w): words.append(w)
+    text = " ".join(words)
+    letters = re.sub(r"[^A-Za-z]", "", text)
+    short = {"I", "A", "OH", "NO", "GO", "OK", "WE", "IT", "IS", "YES", "WOW", "HI"}
+    if len(letters) <= 3 and letters.isupper() and letters not in short: return ""
+    return text if letters else ""
 
 def panels(path):
     """Boxes of comic panels separated by white gutters, in reading order."""
@@ -125,17 +137,26 @@ def import_pdf(pdf, folder):
     doc.close()
     return "\n\n".join(out), images
 
+_tts = None
+
 def speak(text, wav, voice, rate):
-    if os.name != "nt":  # development only: silence
-        with wave.open(str(wav), "wb") as w:
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(22050); w.writeframes(bytes(88200))
-        return
-    txt = Path(wav).with_suffix(".txt"); txt.write_text(text, encoding="utf-8")
-    ps = ("Add-Type -AssemblyName System.Speech;$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
-          "$s.SelectVoiceByHints($env:V);$s.Rate=[int]$env:R;$s.SetOutputToWaveFile($env:O);"
-          "$s.Speak([IO.File]::ReadAllText($env:T,[Text.Encoding]::UTF8));$s.Dispose()")
-    run(["powershell", "-NoProfile", "-Command", ps],
-        env={**os.environ, "V": voice, "R": str(rate), "O": str(wav), "T": str(txt)})
+    """Neural narration (Kokoro, offline). Pace and pauses follow the punctuation."""
+    global _tts
+    if _tts is None:
+        base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent / "voices"
+        _tts = Kokoro(str(base / "kokoro-v1.0.onnx"), str(base / "voices-v1.0.bin"))
+    name = "am_michael" if voice == "Male" else "af_heart"
+    sr, parts = 24000, [np.zeros(2400, np.float32)]
+    for line in re.split(r"(?<=[.!?])\s+", text.strip()):
+        if not re.search(r"[A-Za-z0-9]", line): continue
+        if line.isupper(): line = line.capitalize()  # stops capitals being spelled out
+        slow = line.endswith(("...", "\u2026"))
+        pace = 0.85 if slow else 1.05 if line.endswith("!") else 0.95
+        audio, sr = _tts.create(line, voice=name, speed=min(2.0, max(0.5, pace * (1 + rate * 0.04))), lang="en-us")
+        parts += [audio, np.zeros(int(sr * (0.7 if slow else 0.4)), np.float32)]
+    data = (np.clip(np.concatenate(parts), -1, 1) * 32767).astype("<i2")
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(data.tobytes())
 
 def ai_image(prompt, url):
     body = json.dumps({"prompt": prompt, "seed": 1234, "width": 768, "height": 432, "steps": 25}).encode()
@@ -174,7 +195,7 @@ def render(project, out, progress=lambda m: None, stop=lambda: False):
         m = re.match(r"\[p([\d.]+)\]\s*", block)
         page, text = (m[1], block[m.end():]) if m else ("", block)
         src = project.get("images", {}).get(page)
-        key = hashlib.sha1(json.dumps(["smooth1", block, src, size] + [project.get(k) for k in
+        key = hashlib.sha1(json.dumps(["kokoro1", block, src, size] + [project.get(k) for k in
               ("style", "characters", "sd", "voice", "rate")]).encode()).hexdigest()[:16]
         clip = work / f"{key}.mp4"; clips.append(clip)
         if clip.exists(): continue

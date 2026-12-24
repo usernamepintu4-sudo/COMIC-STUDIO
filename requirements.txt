@@ -3,3 +3,4 @@ Pillow
 imageio-ffmpeg
 pyinstaller
 pypdfium2
+kokoro-onnx
